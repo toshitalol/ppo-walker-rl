@@ -1,32 +1,34 @@
 """
 Walker2D custom Gymnasium environment using PyBullet.
-The robot is a 2D bipedal walker with 6 revolute joints.
+
+The robot is a planar biped: it moves forward along world +y, up along z,
+and its torso leans by rotating about x. Three passive "root" joints keep it
+in that plane; only the six leg joints have motors.
 
 Observation space: 22-dimensional vector
     [0]    torso height (m)
     [1]    torso pitch (rad)
-    [2:8]  joint angles (rad), 6 joints
-    [8:14] joint velocities (rad/s), 6 joints
-    [14]   forward velocity vx (m/s)
-    [15]   lateral velocity vy (m/s)
-    [16]   vertical velocity vz (m/s)
+    [2:8]  joint angles (rad): right hip, knee, ankle, left hip, knee, ankle
+    [8:14] joint velocities (rad/s), same order
+    [14]   forward velocity (m/s, world +y)
+    [15]   lateral velocity (m/s, world x; zero for this planar robot)
+    [16]   vertical velocity (m/s)
     [17]   pitch rate (rad/s)
     [18]   left foot contact (binary)
     [19]   right foot contact (binary)
-    [20]   left thigh angle (rad)
-    [21]   right thigh angle (rad)
+    [20]   left hip angle (rad)
+    [21]   right hip angle (rad)
 
 Action space: 6-dimensional vector in [-1, 1]
-    Continuous joint torques for each of the 6 joints.
+    Torques for the six leg joints, in the order above.
 
 Episode ends when:
-    - torso height < 0.5 m  (robot fell)
-    - |torso pitch| > 1.2 rad  (robot tipped)
-    - 1000 steps elapsed
+    - torso height < 0.8 m  (robot fell)
+    - |torso pitch| > 1.0 rad  (robot tipped)
+    - 1000 steps elapsed (truncation)
 """
 
 import os
-import math
 import numpy as np
 import gymnasium as gym
 from gymnasium import spaces
@@ -66,12 +68,17 @@ class Walker2DEnv(gym.Env):
 
     OBS_DIM = 22
     ACT_DIM = 6
-    MAX_HEIGHT_FALL = 0.5      # m  -- episode ends below this
-    MAX_PITCH = 1.2            # rad -- episode ends above this
+    MAX_HEIGHT_FALL = 0.8      # m  -- episode ends below this
+    MAX_PITCH = 1.0            # rad -- episode ends above this
     SIM_HZ = 240               # physics steps per second
     CTRL_HZ = 60               # agent control steps per second
     SIM_PER_CTRL = SIM_HZ // CTRL_HZ   # = 4
     TORQUE_SCALE = 100.0       # scale action [-1,1] to [-100, 100] Nm
+    START_DROP = -0.304        # lowers the root so the feet start on the ground
+    LEG_JOINTS = (
+        "torso_to_rightleg", "r_knee", "r_ankle",
+        "torso_to_leftleg", "l_knee", "l_ankle",
+    )
 
     def __init__(
         self,
@@ -123,16 +130,16 @@ class Walker2DEnv(gym.Env):
         action = np.clip(action, -1.0, 1.0)
         torques = action * self.TORQUE_SCALE
 
-        # Apply torques and step simulation multiple times
-        for joint_idx, torque in enumerate(torques):
-            p.setJointMotorControl2(
+        # PyBullet clears applied torques after every physics step,
+        # so they must be re-applied on each substep.
+        for _ in range(self.SIM_PER_CTRL):
+            p.setJointMotorControlArray(
                 self._robot,
-                joint_idx,
+                self._leg_ids,
                 p.TORQUE_CONTROL,
-                force=torque,
+                forces=torques.tolist(),
                 physicsClientId=self._physics_client,
             )
-        for _ in range(self.SIM_PER_CTRL):
             p.stepSimulation(physicsClientId=self._physics_client)
 
         obs = self._get_obs()
@@ -146,7 +153,7 @@ class Walker2DEnv(gym.Env):
         if self.render_mode == "human":
             p.resetDebugVisualizerCamera(
                 cameraDistance=3.0,
-                cameraYaw=0,
+                cameraYaw=90,
                 cameraPitch=-20,
                 cameraTargetPosition=info["torso_pos"],
                 physicsClientId=self._physics_client,
@@ -155,35 +162,26 @@ class Walker2DEnv(gym.Env):
         return obs, reward, terminated, truncated, info
 
     def render(self):
-        if self.render_mode == "rgb_array":
-            w, h = 640, 480
-            torso_pos, _ = p.getBasePositionAndOrientation(
-                self._robot, physicsClientId=self._physics_client
-            )
-            view = p.computeViewMatrixFromYawPitchRoll(
-                cameraTargetPosition=torso_pos,
-                distance=3.0,
-                yaw=0,
-                pitch=-20,
-                roll=0,
-                upAxisIndex=2,
-            )
-            proj = p.computeProjectionMatrixFOV(
-                fov=60, aspect=w / h, nearVal=0.1, farVal=100
-            )
-            _, _, px, _, _ = p.getCameraImage(
-                w, h, view, proj,
-                physicsClientId=self._physics_client
-            )
-            img = np.array(px, dtype=np.uint8)
-
-            return np.array(px, dtype=np.uint8)[:, :, :3]
-            if img.ndim == 1:
-                width = 320
-                height = 240
-                img = img.reshape(height, width, 4)
-                return img[:, :, :3]
-        return None
+        if self.render_mode != "rgb_array":
+            return None
+        w, h = 640, 480
+        view = p.computeViewMatrixFromYawPitchRoll(
+            cameraTargetPosition=self._torso_state()[0],
+            distance=3.0,
+            yaw=90,  # side-on view of the walking plane
+            pitch=-10,
+            roll=0,
+            upAxisIndex=2,
+            physicsClientId=self._physics_client,
+        )
+        proj = p.computeProjectionMatrixFOV(
+            fov=60, aspect=w / h, nearVal=0.1, farVal=100,
+            physicsClientId=self._physics_client,
+        )
+        _, _, px, _, _ = p.getCameraImage(
+            w, h, view, proj, physicsClientId=self._physics_client
+        )
+        return np.array(px, dtype=np.uint8).reshape(h, w, 4)[:, :, :3]
 
     def close(self):
         if self._physics_client is not None:
@@ -201,7 +199,7 @@ class Walker2DEnv(gym.Env):
         """Connect to a PyBullet physics server."""
         if self.render_mode == "human":
             self._physics_client = p.connect(p.GUI)
-            p.resetDebugVisualizerCamera(3.0, 0, -20, [0, 0, 1])
+            p.resetDebugVisualizerCamera(3.0, 90, -10, [0, 0, 1])
         else:
             self._physics_client = p.connect(p.DIRECT)
 
@@ -223,84 +221,88 @@ class Walker2DEnv(gym.Env):
         if self._robot is not None:
             p.removeBody(self._robot, physicsClientId=self._physics_client)
 
-        start_pos = [0, 0, 1.4]
-        start_orn = p.getQuaternionFromEuler([0, 0, 0])
-
-        # Use pybullet_data's walker2d if our local asset is not present
-        urdf_path = WALKER_URDF if os.path.exists(WALKER_URDF) else "walker2d.urdf"
+        # The URDF already places the torso 1.4 m above its root, and the
+        # root link has zero mass, so the root stays fixed at the origin.
         self._robot = p.loadURDF(
-            urdf_path,
-            start_pos,
-            start_orn,
+            WALKER_URDF,
+            [0, 0, 0],
+            useFixedBase=True,
             physicsClientId=self._physics_client,
         )
 
-        # Enable torque control for all joints
-        n_joints = p.getNumJoints(
-            self._robot, physicsClientId=self._physics_client
-        )
-        for j in range(n_joints):
+        # Look joints up by name so their order in the URDF cannot mislead us
+        joints, links = {}, {}
+        for j in range(p.getNumJoints(self._robot, physicsClientId=self._physics_client)):
+            info = p.getJointInfo(self._robot, j, physicsClientId=self._physics_client)
+            joints[info[1].decode()] = j
+            links[info[12].decode()] = j
+        self._leg_ids = [joints[n] for n in self.LEG_JOINTS]
+        self._pitch_joint = joints["torso_to_z"]
+        self._torso = links["torso"]
+        self._left_foot = links["l_foot"]
+        self._right_foot = links["r_foot"]
+
+        # Switch off PyBullet's default motors on every joint
+        for j in joints.values():
             p.setJointMotorControl2(
-                self._robot,
-                j,
-                p.VELOCITY_CONTROL,
-                force=0,
+                self._robot, j, p.VELOCITY_CONTROL, force=0,
                 physicsClientId=self._physics_client,
             )
+        p.resetJointState(
+            self._robot, joints["z_to_y"], self.START_DROP,
+            physicsClientId=self._physics_client,
+        )
+        p.performCollisionDetection(physicsClientId=self._physics_client)
+
+    def _torso_state(self):
+        """World position and linear velocity of the torso."""
+        state = p.getLinkState(
+            self._robot, self._torso, computeLinkVelocity=1,
+            computeForwardKinematics=1,
+            physicsClientId=self._physics_client,
+        )
+        return state[0], state[6]
+
+    def _foot_contact(self, link):
+        return int(len(p.getContactPoints(
+            self._robot, self._plane, link, -1,
+            physicsClientId=self._physics_client,
+        )) > 0)
 
     def _get_obs(self):
         """Build the 22-dim observation vector from PyBullet state."""
-        pos, orn = p.getBasePositionAndOrientation(
-            self._robot, physicsClientId=self._physics_client
-        )
-        euler = p.getEulerFromQuaternion(orn)
-        lin_vel, ang_vel = p.getBaseVelocity(
-            self._robot, physicsClientId=self._physics_client
-        )
+        pos, vel = self._torso_state()
+        pitch, pitch_rate = p.getJointState(
+            self._robot, self._pitch_joint,
+            physicsClientId=self._physics_client,
+        )[:2]
+        # The pitch joint is continuous, so wrap the angle into [-pi, pi]
+        pitch = np.arctan2(np.sin(pitch), np.cos(pitch))
 
         joint_states = p.getJointStates(
-            self._robot,
-            range(self.ACT_DIM),
+            self._robot, self._leg_ids,
             physicsClientId=self._physics_client,
         )
         joint_angles = np.array([js[0] for js in joint_states], dtype=np.float32)
         joint_vels = np.array([js[1] for js in joint_states], dtype=np.float32)
 
-        # Foot contacts: check if foot links are in contact with plane
-        contacts_left = int(
-            len(p.getContactPoints(
-                self._robot, self._plane, 4, -1,
-                physicsClientId=self._physics_client
-            )) > 0
-        )
-        contacts_right = int(
-            len(p.getContactPoints(
-                self._robot, self._plane, 7, -1,
-                physicsClientId=self._physics_client
-            )) > 0
-        )
-
-        obs = np.concatenate([
-            [pos[2]],              # [0]  torso height
-            [euler[1]],            # [1]  torso pitch
-            joint_angles,          # [2:8]
-            joint_vels,            # [8:14]
-            [lin_vel[0]],          # [14] forward velocity
-            [lin_vel[1]],          # [15] lateral velocity
-            [lin_vel[2]],          # [16] vertical velocity
-            [ang_vel[1]],          # [17] pitch rate
-            [contacts_left],       # [18]
-            [contacts_right],      # [19]
-            [joint_angles[0]],     # [20] left thigh (repeated for richer signal)
-            [joint_angles[3]],     # [21] right thigh
+        return np.concatenate([
+            [pos[2]],                               # [0]  torso height
+            [pitch],                                # [1]  torso pitch
+            joint_angles,                           # [2:8]
+            joint_vels,                             # [8:14]
+            [vel[1]],                               # [14] forward velocity
+            [vel[0]],                               # [15] lateral velocity
+            [vel[2]],                               # [16] vertical velocity
+            [pitch_rate],                           # [17] pitch rate
+            [self._foot_contact(self._left_foot)],  # [18]
+            [self._foot_contact(self._right_foot)], # [19]
+            [joint_angles[3]],                      # [20] left hip
+            [joint_angles[0]],                      # [21] right hip
         ]).astype(np.float32)
 
-        return obs
-
     def _get_info(self, obs):
-        pos, _ = p.getBasePositionAndOrientation(
-            self._robot, physicsClientId=self._physics_client
-        )
+        pos, _ = self._torso_state()
         return {
             "torso_pos": list(pos),
             "torso_height": float(obs[0]),

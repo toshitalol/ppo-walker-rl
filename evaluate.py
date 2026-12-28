@@ -123,9 +123,9 @@ def main():
                 if frame is not None:
                     ep_frames.append(frame)
 
-        # Check walk success: torso moved >= 3 m in x direction
-        torso_x = info[0].get("torso_pos", [0, 0, 0])[0]
-        success = torso_x >= SUCCESS_DIST
+        # Check walk success: torso moved >= 3 m forward (+y)
+        torso_y = info[0].get("torso_pos", [0, 0, 0])[1]
+        success = torso_y >= SUCCESS_DIST
 
         episode_rewards.append(ep_reward)
         episode_lengths.append(ep_len)
@@ -135,7 +135,7 @@ def main():
         print(
             f"  Episode {ep + 1:3d}: reward={ep_reward:8.1f}  "
             f"length={ep_len:5d}  "
-            f"torso_x={torso_x:5.1f} m  "
+            f"distance={torso_y:5.1f} m  "
             f"{'SUCCESS' if success else 'fell'}"
         )
 

@@ -10,7 +10,7 @@ obs[0]    torso height (m)
 obs[1]    torso pitch (rad)
 obs[2:8]  joint angles (rad)
 obs[8:14] joint velocities (rad/s)
-obs[14]   forward velocity vx (m/s)
+obs[14]   forward velocity (world +y) (m/s)
 obs[15]   lateral velocity vy (m/s)
 obs[16]   vertical velocity vz (m/s)
 obs[17]   pitch rate (rad/s)
@@ -29,7 +29,7 @@ import numpy as np
 def sparse_reward(obs: np.ndarray, action: np.ndarray, info: dict) -> float:
     """
     r_t = +1  if the robot moved forward by more than 0.01 m this step
-          -1  if the robot fell (height < 0.55 m)
+          -1  if the robot fell (height < 0.8 m or |pitch| > 1.0 rad)
            0  otherwise
 
     This reward gives almost no learning signal because the agent needs to
@@ -39,7 +39,7 @@ def sparse_reward(obs: np.ndarray, action: np.ndarray, info: dict) -> float:
     height = obs[0]
     vx = obs[14]
 
-    if height < 0.55:
+    if height < 0.8 or abs(obs[1]) > 1.0:   # same limits as the environment
         return -1.0
     if vx * (1.0 / 60.0) > 0.01:   # distance moved this step > 0.01 m
         return 1.0
@@ -57,7 +57,7 @@ def dense_reward(obs: np.ndarray, action: np.ndarray, info: dict) -> float:
         - c4 * |vy|                      lateral penalty
         + c5 * max(0, 1 - |h - h*|)     height bonus
 
-    Default coefficients: c1=1.0, c2=1.0, c3=0.001, c4=0.5, c5=0.1, h*=1.2
+    Default coefficients: c1=1.0, c2=1.0, c3=0.001, c4=0.5, c5=0.1, h*=1.1
 
     This is the primary reward function for the project.
     Each term has a specific purpose:
@@ -69,10 +69,10 @@ def dense_reward(obs: np.ndarray, action: np.ndarray, info: dict) -> float:
     - Energy penalty:  small penalty on large torques.  This discourages jerky,
       high-effort movements and produces a smoother gait.
     - Lateral penalty:  the agent should walk straight, not sideways.
-    - Height bonus:  softly encourages maintaining upright posture near 1.2 m.
+    - Height bonus:  softly encourages maintaining upright posture near 1.1 m.
     """
     c1, c2, c3, c4, c5 = 1.0, 1.0, 0.001, 0.5, 0.1
-    h_star = 1.2
+    h_star = 1.1
 
     forward_reward = c1 * float(np.clip(obs[14], 0.0, 5.0))
     alive_bonus = c2
@@ -100,7 +100,7 @@ def velocity_only_reward(obs: np.ndarray, action: np.ndarray, info: dict) -> flo
     forward_reward = float(np.clip(obs[14], 0.0, 5.0))
     alive_bonus = 1.0
     lateral_penalty = 0.5 * abs(float(obs[15]))
-    height_error = abs(float(obs[0]) - 1.2)
+    height_error = abs(float(obs[0]) - 1.1)
     height_bonus = 0.1 * max(0.0, 1.0 - height_error)
     return forward_reward + alive_bonus - lateral_penalty + height_bonus
 
@@ -121,7 +121,7 @@ def heavy_energy_reward(obs: np.ndarray, action: np.ndarray, info: dict) -> floa
     function with a badly calibrated coefficient produces unintended behaviour.
     """
     c1, c2, c3, c4, c5 = 1.0, 1.0, 0.01, 0.5, 0.1   # c3 is 10x larger
-    h_star = 1.2
+    h_star = 1.1
 
     forward_reward = c1 * float(np.clip(obs[14], 0.0, 5.0))
     alive_bonus = c2
